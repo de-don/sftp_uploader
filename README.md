@@ -43,3 +43,7 @@ Other flags: `-c path/to/config.ini`, `-version`.
 - The server key is now checked against `~/.ssh/known_hosts`: it is remembered on the
   first connection, and a changed key is refused.
 - File names have a longer random suffix and the right extension (`.jpg`, `.gif`, `.png`).
+
+## License
+
+[MIT](LICENSE)

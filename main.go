@@ -1,142 +1,77 @@
+// Command sftp_uploader uploads a screenshot to your own server over SFTP
+// and puts the link into the clipboard.
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
-	"github.com/gen2brain/beeep"
-	"github.com/go-ini/ini"
-	"github.com/kardianos/osext"
-	"github.com/pkg/sftp"
+	"io"
 	"log"
-	"math/rand"
 	"os"
+	"strings"
 	"time"
+
+	"github.com/gen2brain/beeep"
 )
 
-const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-// Generate random string with n-length
-func RandStringBytes(n int) string {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = letters[rand.Intn(len(letters))]
-	}
-	return string(b)
-}
-
-// Generate image name using the format and random salt
-func generateImageName(format string) string {
-	// generate screen name
-	t := time.Now()
-	return fmt.Sprintf("%s_%s.png", t.Format(format), RandStringBytes(4))
-}
-
-// Load configuration from ini-file and map this to internal structure
-func loadConfig(cfgName string) (map[string]string, error) {
-	executablePath, err := osext.ExecutableFolder()
-	if err != nil {
-		log.Fatal("Error: Couldn't determine working directory: " + err.Error())
-	}
-	// Set the working directory to the path the executable is located in.
-	_ = os.Chdir(executablePath)
-
-	// load configuration
-	cfg, err := ini.LoadSources(ini.LoadOptions{
-		IgnoreInlineComment:         true,
-		UnescapeValueCommentSymbols: true,
-	}, cfgName)
-
-	if err != nil {
-		return nil, err
-	}
-	data := map[string]string{
-		"username":        cfg.Section("credentials").Key("username").String(),
-		"password":        cfg.Section("credentials").Key("password").String(),
-		"host":            cfg.Section("server").Key("host").String(),
-		"port":            cfg.Section("server").Key("port").String(),
-		"nameFormat":      cfg.Section("other").Key("name_pattern").String(),
-		"uploadDirectory": cfg.Section("other").Key("upload_directory").String(),
-		"urlPattern":      cfg.Section("other").Key("url_pattern").String(),
-	}
-	return data, nil
-}
-
-// Show the successful notification
-func notify(title, text string) {
-	log.Println(text)
-	if err := beeep.Notify(title, text, ""); err != nil {
-		panic(err)
-	}
-}
-
-// Show the alert
-func alertError(title, text string) {
-	log.Println(text)
-	if err := beeep.Alert(title, text, ""); err != nil {
-		panic(err)
-	}
-	os.Exit(1)
-}
+var version = "dev"
 
 func main() {
-	rand.Seed(time.Now().UnixNano())
-
-	var res = flag.Bool("r", false, "true - load from clipboard, 1 - load from stdin")
+	log.SetFlags(0)
+	fromStdin := flag.Bool("r", false, "read the image from stdin instead of the clipboard")
+	configPath := flag.String("c", "", "path to config.ini")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
-	// load configuration
-	config, err := loadConfig("./config.ini")
-	if err != nil {
-		alertError("Config error", "Fail to read file: "+err.Error())
+	if *showVersion {
+		fmt.Println(version)
+		return
 	}
 
-	// generate screen name
-	screenName := generateImageName(config["nameFormat"])
+	link, err := run(*configPath, *fromStdin, os.Stdin)
+	if err != nil {
+		log.Println(err)
+		_ = beeep.Alert("Upload failed", err.Error(), "")
+		os.Exit(1)
+	}
 
-	// get raw image from clipboard or stdin
+	fmt.Println(link)
+	if err := putTextToClipboard(link); err != nil {
+		log.Println("could not copy the link:", err)
+		_ = beeep.Alert("Image uploaded, link not copied", link, "")
+		return
+	}
+	_ = beeep.Notify("Image uploaded", link, "")
+}
+
+func run(configPath string, fromStdin bool, stdin io.Reader) (string, error) {
+	path, err := findConfig(configPath)
+	if err != nil {
+		return "", err
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return "", fmt.Errorf("config %s: %w", path, err)
+	}
+
 	var image []byte
-	if *res == false {
-		if image, err = getImageFromClipboard(); err != nil {
-			alertError("Image error", "Image not found in buffer")
-		}
+	if fromStdin {
+		image, err = io.ReadAll(stdin)
 	} else {
-		if image, err = getImageFromStdin(); err != nil {
-			alertError("Image error", "Image not found in stdin")
-		}
+		image, err = getImageFromClipboard()
 	}
-
-	// check that it is really image
-	if !isImage(image) {
-		alertError("Image error", "Input data not is image")
-	}
-
-	// create ssh connection
-	connection, err := createSshSession(
-		config["host"],
-		config["port"],
-		config["username"],
-		config["password"],
-	)
 	if err != nil {
-		alertError("Connection error", "Failed to dial: "+err.Error())
+		return "", fmt.Errorf("could not read the image: %w", err)
+	}
+	ext := imageExtension(image)
+	if ext == "" {
+		return "", errors.New("the input is not a PNG, JPEG or GIF image")
 	}
 
-	// create sftp connection
-	sftpConn, err := sftp.NewClient(connection)
-	if err != nil {
-		alertError("Connection error", err.Error())
+	name := imageName(cfg.NamePattern, ext, time.Now())
+	if err := upload(cfg, name, image); err != nil {
+		return "", err
 	}
-	defer sftpConn.Close()
-
-	// upload image
-	if saveImageOnServer(sftpConn, config["uploadDirectory"], screenName, image) != nil {
-		log.Fatalf("Can't upload image: %s", err)
-		alertError("Connection error", "Can't upload image: "+err.Error())
-	}
-
-	// save link to clipboard
-	link := fmt.Sprintf(config["urlPattern"], screenName)
-	_ = putTextToClipboard(link)
-
-	notify("Image uploaded", link)
+	return strings.Replace(cfg.URLPattern, "%s", name, 1), nil
 }

@@ -1,4 +1,4 @@
+/sftp_uploader
+/config.ini
+/dist/
 .idea/
-screen.sh
-sftp_uploader
-config.ini
